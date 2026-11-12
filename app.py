@@ -2,7 +2,8 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import os
-os.environ['OMP_NUM_THREADS'] = '1' #for running on my macbook, disable for windows
+#os.environ['OMP_NUM_THREADS'] = '1' #For running on my MacBook, disable for Windows
+import torch
 import requests
 import spotipy
 import lyricsgenius
@@ -11,12 +12,12 @@ import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from bs4 import BeautifulSoup
 from spotipy.oauth2 import SpotifyClientCredentials
-from sentence_transformers import SentenceTransformer
+from FlagEmbedding import BGEM3FlagModel
 
-#Page Setup
-st.set_page_config(page_title="Music Recommendation ML P›roject", layout="wide")
+# Page Setup
+st.set_page_config(page_title="Music Recommendation ML Project", layout="wide")
 
-#Environment & API Clients
+# Environment & API Clients
 load_dotenv()
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
 
@@ -27,10 +28,12 @@ sp = spotipy.Spotify(auth_manager=SpotifyClientCredentials(
 
 genius = lyricsgenius.Genius(os.getenv("GENIUS_ACCESS_TOKEN"), timeout=15, retries=3)
 
-#Resource Caching
+# Resource Caching
 @st.cache_resource
 def load_models():
-    model_instance = SentenceTransformer("BAAI/bge-m3")
+    # Use FP16 on CUDA (Windows NVIDIA GPU) and FP32 on CPU/MPS (MacBook)
+    use_fp16 = torch.cuda.is_available()
+    model_instance = BGEM3FlagModel("BAAI/bge-m3", use_fp16=use_fp16)
     faiss_index = faiss.read_index("data/processed/lyric_embeddings.index")
     return model_instance, faiss_index
 
@@ -55,7 +58,21 @@ model, index = load_models()
 final_df = load_dataframe()
 normalized_noise_genres = fetch_every_noise_genres()
 
-#Backend Logic
+# Backend Logic
+def extract_bgem3_keywords(lexical_dict, top_n=5):
+    if not lexical_dict:
+        return ""
+    sorted_tokens = sorted(lexical_dict.items(), key=lambda x: x[1], reverse=True)
+    keywords = []
+    for token_id_str, weight in sorted_tokens:
+        token_text = model.tokenizer.decode([int(token_id_str)]).strip()
+        token_clean = "".join([c for c in token_text if c.isalpha()])
+        if len(token_clean) > 2:
+            keywords.append(token_clean.lower())
+            if len(keywords) == top_n:
+                break
+    return ", ".join(keywords)
+
 def split_genres_normalized(tag_list):
     if not isinstance(tag_list, list):
         return [], []
@@ -75,7 +92,8 @@ def fetch_lastfm_tags(artist, track, api_key):
     response = requests.get(url, params=params)
     if response.status_code == 200:
         tags = [tag['name'] for tag in response.json().get('toptags', {}).get('tag', [])]
-        if tags: return tags
+        if tags:
+            return tags
     params['method'] = 'artist.gettoptags'
     response = requests.get(url, params=params)
     if response.status_code == 200:
@@ -89,16 +107,28 @@ def get_track_vector_and_meta(artist_name, track_title):
     ]
     if not local_match.empty:
         row_idx = local_match.index[0]
-        return index.reconstruct(int(row_idx)), local_match.iloc[0]['genres']
+        vector = index.reconstruct(int(row_idx))
+        genres = local_match.iloc[0]['genres']
+        keywords = local_match.iloc[0].get('bge_keywords', '')
+        return vector, genres, keywords
     
     raw_tags = fetch_lastfm_tags(artist_name, track_title, LASTFM_API_KEY)
     clean_genres, _ = split_genres_normalized(raw_tags) 
     
     song = genius.search_song(track_title, artist_name)
     if not song or not song.lyrics:
-        return None, None
+        return None, None, ""
         
-    return model.encode(song.lyrics), clean_genres
+    output = model.encode(
+        [song.lyrics],
+        return_dense=True,
+        return_sparse=True,
+        return_colbert_vecs=False
+    )
+    vector = output['dense_vecs'][0]
+    live_keywords = extract_bgem3_keywords(output['lexical_weights'][0])
+    
+    return vector, clean_genres, live_keywords
 
 def fetch_lastfm_user_profile(username, api_key, limit=20):
     url = "https://ws.audioscrobbler.com/2.0/"
@@ -111,7 +141,7 @@ def fetch_lastfm_user_profile(username, api_key, limit=20):
 def build_user_centroid(user_tracks):
     vectors = []
     for track in user_tracks:
-        vector, _ = get_track_vector_and_meta(track['artist'], track['song'])
+        vector, _, _ = get_track_vector_and_meta(track['artist'], track['song'])
         if vector is not None:
             vectors.append(vector)
     if not vectors:
@@ -133,7 +163,11 @@ def generate_recommendations(centroid, user_tracks, top_k=5, mode="similar"):
             continue
             
         recommendations.append({
-            'artist': artist, 'song': row['song'], 'genres': row['genres'],
+            'artist': artist,
+            'song': row['song'],
+            'genres': row['genres'],
+            'keywords': row.get('bge_keywords', ''),
+            'lyrics': row['text'],
             'similarity_score': round(float(distances[0][i]), 4)
         })
         if len(recommendations) >= top_k:
@@ -152,7 +186,7 @@ def fetch_spotify_assets(artist, track):
     spotify_url = track_data.get('external_urls', {}).get('spotify')
     return album_art, preview_url, spotify_url
 
-#Streamlit UI
+# Streamlit UI
 st.title("🎵 Music Recommendation ML Project")
 
 st.sidebar.header("User Profile")
@@ -175,22 +209,25 @@ if generate_btn:
                     col1, col2 = st.columns([1, 4])
                     with col1:
                         if art_url:
-                            st.image(art_url, width=300)
+                            st.image(art_url, width=250)
                         else:
                             st.write("💿 No Art Available")
                     with col2:
                         st.subheader(f"[{row['song']}]({spot_link})")
                         st.write(f"**Artist:** {row['artist']}")
                         st.write(f"**Genres:** {', '.join(row['genres']) if row['genres'] else 'Unknown'}")
+                        st.write(f"**Lyric Themes / Keywords:** {row['keywords'] if row['keywords'] else 'N/A'}")
                         if spot_link:
                             track_id = spot_link.split('/')[-1]
                             embed_url = f"https://open.spotify.com/embed/track/{track_id}"
                             components.html(
-                            f'<iframe src="{embed_url}" width="100%" height="175" frameBorder="0" allow="encrypted-media"></iframe>',
-                            height=175,
-                        )
+                                f'<iframe src="{embed_url}" width="100%" height="175" frameBorder="0" allow="encrypted-media"></iframe>',
+                                height=175,
+                            )
                         else:
                             st.caption("Spotify player unavailable for this track.")
+                        with st.expander("📝 View Lyrics"):
+                            st.text(row.get('lyrics', 'Lyrics not available.'))
                     st.divider()
 
             with tab1:
