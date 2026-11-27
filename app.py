@@ -9,6 +9,7 @@ import spotipy
 import lyricsgenius
 import faiss
 import streamlit.components.v1 as components
+from collections import Counter
 from dotenv import load_dotenv
 from bs4 import BeautifulSoup
 from spotipy.oauth2 import SpotifyClientCredentials
@@ -31,7 +32,7 @@ genius = lyricsgenius.Genius(os.getenv("GENIUS_ACCESS_TOKEN"), timeout=15, retri
 # Resource Caching
 @st.cache_resource
 def load_models():
-    # Use FP16 on CUDA (Windows NVIDIA GPU) and FP32 on CPU/MPS (MacBook)
+    # Use FP16 on CUDA (Windows NVIDIA GPU) and FP32 on CPU (MacBook)
     use_fp16 = torch.cuda.is_available()
     model_instance = BGEM3FlagModel("BAAI/bge-m3", use_fp16=use_fp16)
     faiss_index = faiss.read_index("data/processed/lyric_embeddings.index")
@@ -140,13 +141,38 @@ def fetch_lastfm_user_profile(username, api_key, limit=20):
 
 def build_user_centroid(user_tracks):
     vectors = []
+    genre_counts = Counter()
+    keyword_counts = Counter()
+    resolved_tracks = []
+
     for track in user_tracks:
-        vector, _, _ = get_track_vector_and_meta(track['artist'], track['song'])
+        vector, genres, keywords = get_track_vector_and_meta(track['artist'], track['song'])
         if vector is not None:
             vectors.append(vector)
+            if genres:
+                genre_counts.update(genres)
+            if keywords:
+                kw_list = [k.strip() for k in keywords.split(",") if k.strip()]
+                keyword_counts.update(kw_list)
+            resolved_tracks.append({
+                "Artist": track['artist'],
+                "Track": track['song'],
+                "Genres": ", ".join(genres[:3]) if genres else "Unknown",
+                "Lyric Keywords": keywords if keywords else "N/A"
+            })
+
     if not vectors:
         raise ValueError("Could not resolve any vectors for the user profile.")
-    return np.mean(np.array(vectors), axis=0).astype('float32')
+
+    centroid = np.mean(np.array(vectors), axis=0).astype('float32')
+    profile_summary = {
+        "top_genres": [g for g, _ in genre_counts.most_common(8)],
+        "top_keywords": [k for k, _ in keyword_counts.most_common(10)],
+        "resolved_count": len(vectors),
+        "total_requested": len(user_tracks),
+        "seed_tracks": pd.DataFrame(resolved_tracks)
+    }
+    return centroid, profile_summary
 
 def generate_recommendations(centroid, user_tracks, top_k=5, mode="similar"):
     search_depth = 50 if mode == "similar" else 150 
@@ -197,10 +223,33 @@ if generate_btn:
     with st.spinner("Analyzing profile and computing lyric embeddings..."):
         my_tracks = fetch_lastfm_user_profile(username_input, LASTFM_API_KEY)
         if my_tracks:
-            centroid = build_user_centroid(my_tracks)
+            centroid, profile_summary = build_user_centroid(my_tracks)
+
+            st.subheader(f"🎧 Taste Profile for {username_input}")
+            col_a, col_b, col_c = st.columns([2, 2, 1])
+
+            with col_a:
+                genres_text = ", ".join(profile_summary["top_genres"]) if profile_summary["top_genres"] else "None detected"
+                st.markdown(f"**Top Genres / Tags:** {genres_text}")
+
+            with col_b:
+                keywords_text = ", ".join(profile_summary["top_keywords"]) if profile_summary["top_keywords"] else "None detected"
+                st.markdown(f"**Dominant Lyric Themes:** {keywords_text}")
+
+            with col_c:
+                st.metric(
+                    label="Seed Tracks Encoded",
+                    value=f"{profile_summary['resolved_count']} / {profile_summary['total_requested']}"
+                )
+
+            with st.expander("View Seed Tracks Used to Build Centroid"):
+                st.dataframe(profile_summary["seed_tracks"], use_container_width=True, hide_index=True)
+
+            st.divider()
+
             similar_df = generate_recommendations(centroid, my_tracks, top_k=5, mode="similar")
             discovery_df = generate_recommendations(centroid, my_tracks, top_k=5, mode="discovery")
-            
+
             tab1, tab2 = st.tabs(["🎧 Similar Tracks", "🚀 Discovery Tracks"])
             
             def render_track_cards(df):
